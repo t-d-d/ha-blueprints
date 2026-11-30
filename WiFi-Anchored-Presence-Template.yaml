@@ -1,0 +1,159 @@
+blueprint:
+  name: WiFi-Anchored Presence (template device tracker)
+  description: >
+    Template device tracker port of the WiFi-Anchored Presence automation
+    blueprint. It does not call device_tracker.see.
+
+    1. ANCHORS you to Home while the phone is on a home WiFi network.
+    2. RELEASES you to GPS when you leave.
+    3. On a foreign WiFi network with a stale "home" GPS fix, marks you away
+       and asks the phone for a fresh location.
+    4. When WiFi drops and GPS has not reported since, waits the grace period,
+       marks you away, then asks the phone for a fresh location.
+
+    REQUIRED: Companion App with the WiFi connection sensor enabled.
+
+    Usage, under the template: key:
+
+      - use_blueprint:
+          path: t-d-d/WiFi-Anchored-Presence-Template.yaml
+          input:
+            gps_tracker: device_tracker.my_phone
+            wifi_sensor: sensor.my_phone_wifi_connection
+            home_ssids: MyHomeWiFi
+        name: My WiFi-Anchored Presence
+        unique_id: wifi_anchored_presence_me
+  domain: template
+  author: t-d-d
+  source_url: https://raw.githubusercontent.com/t-d-d/ha-blueprints/refs/heads/master/WiFi-Anchored-Presence-Template.yaml
+  homeassistant:
+    min_version: "2026.8.0"
+  input:
+    gps_tracker:
+      name: Companion App Tracker
+      description: The main GPS entity (e.g. device_tracker.pixel_7).
+      selector:
+        entity:
+          domain: device_tracker
+          integration: mobile_app
+    wifi_sensor:
+      name: WiFi Connection Sensor (SSID)
+      description: Android = 'sensor.[name]_wifi_connection', iOS = 'sensor.[name]_ssid'
+      selector:
+        entity:
+          domain: sensor
+          integration: mobile_app
+    home_ssids:
+      name: Home SSIDs
+      description: Comma-separated list of your home networks.
+      selector:
+        text:
+    grace_period:
+      name: Grace Period (before marking Away)
+      description: Time to wait after WiFi drops before marking Away.
+      default: 120
+      selector:
+        number:
+          min: 0
+          max: 600
+          unit_of_measurement: seconds
+          mode: slider
+    ping_delay:
+      name: Getaway Period (before GPS ping)
+      description: Time to wait after marking Away before requesting a GPS update.
+      default: 180
+      selector:
+        number:
+          min: 0
+          max: 600
+          unit_of_measurement: seconds
+          mode: slider
+
+trigger_variables:
+  grace_sec: !input grace_period
+  ping_sec: !input ping_delay
+
+triggers:
+  - trigger: state
+    entity_id: !input gps_tracker
+    id: gps
+  - trigger: state
+    entity_id: !input wifi_sensor
+    to: null
+    id: wifi
+  - trigger: state
+    entity_id: !input wifi_sensor
+    to: null
+    for:
+      seconds: "{{ grace_sec }}"
+    id: grace
+  - trigger: state
+    entity_id: !input wifi_sensor
+    to: null
+    for:
+      seconds: "{{ grace_sec + ping_sec }}"
+    id: ping
+  - trigger: homeassistant
+    event: start
+    id: start
+  - trigger: event
+    event_type: event_template_reloaded
+    id: reload
+
+variables:
+  gps_entity: !input gps_tracker
+  wifi_entity: !input wifi_sensor
+  ssid_input: !input home_ssids
+  base_name: "{{ gps_entity.split('.')[1] }}"
+  # home_wifi   = on a home SSID, anchor to zone.home
+  # gps         = follow the phone's GPS tracker
+  # forced_away = GPS still says home but is stale, report not_home
+  # hold        = inside the grace period (or battery critical), change nothing
+  mode: >-
+    {% set ssid = states(wifi_entity) %}
+    {% set home_ssids = (ssid_input | string).split(',') | map('trim') | list %}
+    {% set gps = states[gps_entity] %}
+    {% set wifi = states[wifi_entity] %}
+    {% set gps_home = gps is not none and gps.state == 'home' %}
+    {% set gps_time = as_timestamp(gps.last_reported, 0) if gps is not none else 0 %}
+    {% set wifi_time = as_timestamp(wifi.last_changed, 0) if wifi is not none else 0 %}
+    {% set batt = states('sensor.' ~ base_name ~ '_battery_level') | int(100) %}
+    {% set waited = trigger.id in ['grace', 'ping']
+       or as_timestamp(now()) - wifi_time >= grace_sec %}
+    {% if ssid in home_ssids %}home_wifi
+    {% elif ssid not in ['unknown', 'unavailable', '<not connected>', 'Not Connected'] %}{{ 'forced_away' if gps_home else 'gps' }}
+    {% elif not gps_home or gps_time >= wifi_time %}gps
+    {% elif batt >= 5 and waited %}forced_away
+    {% else %}hold
+    {% endif %}
+  do_ping: "{{ mode == 'forced_away' and trigger.id in ['wifi', 'ping'] }}"
+
+conditions:
+  - condition: template
+    value_template: "{{ mode != 'hold' }}"
+
+actions:
+  - if:
+      - condition: template
+        value_template: "{{ do_ping }}"
+    then:
+      - action: "notify.mobile_app_{{ base_name }}"
+        data:
+          message: request_location_update
+
+device_tracker:
+  latitude: >-
+    {{ state_attr('zone.home', 'latitude') if mode == 'home_wifi'
+       else state_attr(gps_entity, 'latitude') if mode == 'gps'
+       else none }}
+  longitude: >-
+    {{ state_attr('zone.home', 'longitude') if mode == 'home_wifi'
+       else state_attr(gps_entity, 'longitude') if mode == 'gps'
+       else none }}
+  location_accuracy: >-
+    {{ 10 if mode == 'home_wifi'
+       else state_attr(gps_entity, 'gps_accuracy') | int(0) if mode == 'gps'
+       else none }}
+  in_zones: "{{ [] if mode == 'forced_away' else none }}"
+  attributes:
+    anchor_mode: "{{ mode }}"
