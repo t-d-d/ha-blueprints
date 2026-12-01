@@ -1,15 +1,23 @@
 blueprint:
   name: WiFi-Anchored Presence (template device tracker)
   description: >
-    Template device tracker port of the WiFi-Anchored Presence automation
-    blueprint. It does not call device_tracker.see.
+    A presence tracker for one person that only changes its mind on decisive
+    evidence.
 
-    1. ANCHORS you to Home while the phone is on a home WiFi network.
-    2. RELEASES you to GPS when you leave.
-    3. On a foreign WiFi network with a stale "home" GPS fix, marks you away
-       and asks the phone for a fresh location.
-    4. When WiFi drops and GPS has not reported since, waits the grace period,
-       marks you away, then asks the phone for a fresh location.
+    1. HOME while the phone app reports a home WiFi network. Nothing overrides this.
+    2. HOME when the router sees the phone join (optional). Only the change from
+       not_home to home is used. The router is never used to mark anyone away.
+    3. AWAY while the phone app reports some other WiFi network.
+    4. After the phone joins or leaves home WiFi, GPS is ignored for a margin
+       (the app can deliver a fix that is up to 5 minutes old). The phone is then
+       asked for a fresh location, and that decides. If it never answers after
+       leaving home WiFi, the tracker goes away.
+    5. While the tracker says home, a GPS fix outside the home zone only moves it
+       to away if the fix is clearly away: far from home, or accurate and outside
+       the zone. Coarse fixes near home are treated as drift and ignored.
+
+    The rules are tested in tests/wifi-anchored-presence (exhaustive model check
+    and replay of recorded history).
 
     REQUIRED: Companion App with the WiFi connection sensor enabled.
 
@@ -21,6 +29,7 @@ blueprint:
             gps_tracker: device_tracker.my_phone
             wifi_sensor: sensor.my_phone_wifi_connection
             home_ssids: MyHomeWiFi
+            router_tracker: device_tracker.my_phone_on_the_router
         name: My WiFi-Anchored Presence
         unique_id: wifi_anchored_presence_me
   domain: template
@@ -48,9 +57,34 @@ blueprint:
       description: Comma-separated list of your home networks.
       selector:
         text:
-    grace_period:
-      name: Grace Period (before marking Away)
-      description: Time to wait after WiFi drops before marking Away.
+    router_tracker:
+      name: Router Tracker (optional)
+      description: >
+        The router's device tracker for this phone. Only the moment it changes
+        from not_home to home is used, as proof the phone has just joined the
+        home network.
+      default: []
+      selector:
+        entity:
+          domain: device_tracker
+    margin:
+      name: Margin
+      description: >
+        How long GPS is ignored after the phone joins or leaves home WiFi,
+        before the phone is asked for a fresh location. Keep it at or above the
+        oldest fix the app will send (5 minutes).
+      default: 300
+      selector:
+        number:
+          min: 0
+          max: 900
+          unit_of_measurement: seconds
+          mode: slider
+    reply_wait:
+      name: Reply Wait
+      description: >
+        After leaving home WiFi, how long past the margin to wait for the
+        phone's answer before marking Away.
       default: 120
       selector:
         number:
@@ -58,10 +92,37 @@ blueprint:
           max: 600
           unit_of_measurement: seconds
           mode: slider
-    ping_delay:
-      name: Getaway Period (before GPS ping)
-      description: Time to wait after marking Away before requesting a GPS update.
-      default: 180
+    clearly_away_distance:
+      name: Clearly Away Distance
+      description: >
+        While the tracker says Home, a GPS fix further than this from home
+        always counts as away.
+      default: 500
+      selector:
+        number:
+          min: 100
+          max: 5000
+          unit_of_measurement: m
+          mode: box
+    accurate_fix:
+      name: Accurate Fix
+      description: >
+        A fix with a reported accuracy at or below this is trusted as a true
+        position, so it counts as away as soon as it is outside the home zone.
+      default: 50
+      selector:
+        number:
+          min: 5
+          max: 200
+          unit_of_measurement: m
+          mode: box
+    grace_period:
+      name: Grace Period (before home WiFi has been seen)
+      description: >
+        Only used until the app has reported a home WiFi network for the first
+        time: how long to wait after a WiFi change before distrusting a GPS fix
+        that still says Home.
+      default: 120
       selector:
         number:
           min: 0
@@ -71,7 +132,8 @@ blueprint:
 
 trigger_variables:
   grace_sec: !input grace_period
-  ping_sec: !input ping_delay
+  margin_sec: !input margin
+  wait_sec: !input reply_wait
 
 triggers:
   - trigger: state
@@ -91,8 +153,22 @@ triggers:
     entity_id: !input wifi_sensor
     to: null
     for:
-      seconds: "{{ grace_sec + ping_sec }}"
+      seconds: "{{ margin_sec }}"
     id: ping
+  - trigger: state
+    entity_id: !input wifi_sensor
+    to: null
+    for:
+      seconds: "{{ margin_sec + wait_sec }}"
+    id: away
+  - trigger: state
+    entity_id: !input router_tracker
+    from: not_home
+    to: home
+    id: router
+  - trigger: time_pattern
+    minutes: "/5"
+    id: recheck
   - trigger: homeassistant
     event: start
     id: start
@@ -103,34 +179,137 @@ triggers:
 variables:
   gps_entity: !input gps_tracker
   wifi_entity: !input wifi_sensor
+  router_entity: !input router_tracker
   ssid_input: !input home_ssids
+  far_m: !input clearly_away_distance
+  good_m: !input accurate_fix
   base_name: "{{ gps_entity.split('.')[1] }}"
-  # home_wifi   = on a home SSID, anchor to zone.home
+  # This tracker's own entity. It keeps two timestamps in its attributes
+  # (left_home_wifi_at, router_joined_at) and finds itself by presence_source,
+  # so use one instance of this blueprint per gps_tracker.
+  self_id: >-
+    {{ states.device_tracker
+       | selectattr('attributes.presence_source', 'defined')
+       | selectattr('attributes.presence_source', 'eq', gps_entity)
+       | map(attribute='entity_id') | first | default('') }}
+  # f = the facts the ladder decides on. Everything that reads Home Assistant
+  # state is here; `mode` and `do_ping` below are pure functions of f.
+  #   w              home | other | none: the app's WiFi sensor, classified
+  #   wage, dgw      seconds since that sensor changed; how long after the
+  #                  change the latest GPS fix arrived (-1 = before it)
+  #   left, lage, dgl      the same, measured from when the app last left a home network
+  #   router_latest  the router saw the phone join after that (and after the
+  #                  app joined another network, if it says it is on one)
+  #   rage, dgr      the same again, measured from that router sighting
+  #   gps_home, decisive   latest fix is in the home zone / clearly away
+  #   belief_home    what this tracker says right now
+  f: >-
+    {%- set now_ts = as_timestamp(now()) -%}
+    {%- set home_ssids = (ssid_input | string).split(',') | map('trim') | list -%}
+    {%- set no_wifi = ['unknown', 'unavailable', '<not connected>', 'Not Connected', '<unknown ssid>'] -%}
+    {%- set ssid = states(wifi_entity) -%}
+    {%- set w = 'home' if ssid in home_ssids else ('none' if ssid in no_wifi else 'other') -%}
+    {%- set wifi = states[wifi_entity] -%}
+    {%- set t_wifi = as_timestamp(wifi.last_changed, 0) if wifi is not none else 0 -%}
+    {%- set gps = states[gps_entity] -%}
+    {%- set t_gps = as_timestamp(gps.last_reported, 0) if gps is not none else 0 -%}
+    {%- set gps_home = gps is not none and gps.state == 'home' -%}
+    {%- set hlat = state_attr('zone.home', 'latitude') | float(0) -%}
+    {%- set hlon = state_attr('zone.home', 'longitude') | float(0) -%}
+    {%- set radius = state_attr('zone.home', 'radius') | float(100) -%}
+    {%- set lat = state_attr(gps_entity, 'latitude') -%}
+    {%- set lon = state_attr(gps_entity, 'longitude') -%}
+    {%- set acc = state_attr(gps_entity, 'gps_accuracy') | float(100000) -%}
+    {%- set dist = 0 -%}
+    {%- if lat is number and lon is number -%}
+      {%- set dx = (lon - hlon) * cos(hlat * pi / 180) * 111320 -%}
+      {%- set dy = (lat - hlat) * 111320 -%}
+      {%- set dist = sqrt(dx * dx + dy * dy) -%}
+    {%- endif -%}
+    {%- set decisive = dist > far_m or (acc <= good_m and dist - acc > radius) -%}
+    {%- set prev_left = as_timestamp(state_attr(self_id, 'left_home_wifi_at'), 0) | float(0) -%}
+    {%- set prev_router = as_timestamp(state_attr(self_id, 'router_joined_at'), 0) | float(0) -%}
+    {%- set left_now = trigger.id == 'wifi' and trigger.from_state is not none
+        and trigger.from_state.state in home_ssids and w != 'home' -%}
+    {%- set t_left = now_ts if left_now else prev_left -%}
+    {%- set has_router = router_entity is string and router_entity != '' -%}
+    {%- set t_router = now_ts if trigger.id == 'router' else (prev_router if has_router else 0) -%}
+    {%- set batt = states('sensor.' ~ base_name ~ '_battery_level') | int(100) -%}
+    {{- dict(
+        w=w,
+        wage=now_ts - t_wifi,
+        dgw=(t_gps - t_wifi) if t_gps >= t_wifi else -1,
+        left=t_left > 0,
+        lage=now_ts - t_left,
+        dgl=(t_gps - t_left) if (t_left > 0 and t_gps >= t_left) else -1,
+        router_latest=t_router > 0 and t_router > t_left and (w != 'other' or t_router > t_wifi),
+        rage=now_ts - t_router,
+        dgr=(t_gps - t_router) if t_gps >= t_router else -1,
+        gps_home=gps_home,
+        decisive=decisive,
+        belief_home=is_state(self_id, 'home'),
+        batt_ok=batt >= 5,
+        t_left=t_left,
+        t_router=t_router,
+        prev_mode=state_attr(self_id, 'anchor_mode'),
+        prev_lat=state_attr(self_id, 'latitude'),
+        prev_lon=state_attr(self_id, 'longitude'),
+        prev_acc=state_attr(self_id, 'gps_accuracy')
+      ) -}}
+  # home_wifi   = app is on a home SSID, anchor to zone.home
+  # home_router = the router saw the phone join, anchor to zone.home
   # gps         = follow the phone's GPS tracker
-  # forced_away = GPS still says home but is stale, report not_home
-  # hold        = inside the grace period (or battery critical), change nothing
+  # forced_away = away without coordinates (GPS is stale or the phone is silent)
+  # hold        = change nothing
   mode: >-
-    {% set ssid = states(wifi_entity) %}
-    {% set home_ssids = (ssid_input | string).split(',') | map('trim') | list %}
-    {% set gps = states[gps_entity] %}
-    {% set wifi = states[wifi_entity] %}
-    {% set gps_home = gps is not none and gps.state == 'home' %}
-    {% set gps_time = as_timestamp(gps.last_reported, 0) if gps is not none else 0 %}
-    {% set wifi_time = as_timestamp(wifi.last_changed, 0) if wifi is not none else 0 %}
-    {% set batt = states('sensor.' ~ base_name ~ '_battery_level') | int(100) %}
-    {% set waited = trigger.id in ['grace', 'ping']
-       or as_timestamp(now()) - wifi_time >= grace_sec %}
-    {% if ssid in home_ssids %}home_wifi
-    {% elif ssid not in ['unknown', 'unavailable', '<not connected>', 'Not Connected'] %}{{ 'forced_away' if gps_home else 'gps' }}
-    {% elif not gps_home or gps_time >= wifi_time %}gps
-    {% elif batt >= 5 and waited %}forced_away
-    {% else %}hold
-    {% endif %}
-  do_ping: "{{ mode == 'forced_away' and trigger.id in ['wifi', 'ping'] }}"
-
-conditions:
-  - condition: template
-    value_template: "{{ mode != 'hold' }}"
+    {%- set by_gps = 'gps' if (f.gps_home or f.decisive or not f.belief_home) else 'hold' -%}
+    {%- if f.w == 'home' -%}
+      home_wifi
+    {%- elif f.router_latest -%}
+      {{ by_gps if f.dgr >= margin_sec else 'home_router' }}
+    {%- elif f.w == 'other' -%}
+      {{ 'forced_away' if f.gps_home else 'gps' }}
+    {%- elif f.left -%}
+      {%- if f.dgl >= margin_sec -%}
+        {{ by_gps }}
+      {%- elif f.lage >= margin_sec + wait_sec and f.batt_ok -%}
+        forced_away
+      {%- else -%}
+        hold
+      {%- endif -%}
+    {%- else -%}
+      {%- set waited = trigger.id in ['grace', 'ping'] or f.wage >= grace_sec -%}
+      {%- if f.gps_home and f.dgw >= 0 -%}
+        gps
+      {%- elif not f.gps_home and (f.decisive or not f.belief_home) -%}
+        gps
+      {%- elif not f.gps_home and f.dgw >= 0 -%}
+        hold
+      {%- elif waited and f.batt_ok -%}
+        forced_away
+      {%- else -%}
+        hold
+      {%- endif -%}
+    {%- endif -%}
+  # Ask the phone for a fresh location.
+  do_ping: >-
+    {%- set tid = trigger.id -%}
+    {%- if f.w == 'home' -%}
+      false
+    {%- elif f.router_latest -%}
+      {{ tid == 'recheck' and f.dgr >= 0 and f.dgr < margin_sec and not f.gps_home
+         and f.rage >= margin_sec and f.rage < margin_sec + 900 }}
+    {%- elif f.w == 'other' -%}
+      {{ f.gps_home and tid in ['wifi', 'ping'] }}
+    {%- elif f.left -%}
+      {{ mode == 'hold' and f.dgl < margin_sec and f.lage < margin_sec + wait_sec
+         and (tid == 'ping' or (tid == 'recheck' and f.lage >= margin_sec)) }}
+    {%- else -%}
+      {{ mode == 'forced_away' and tid in ['wifi', 'ping'] }}
+    {%- endif -%}
+  # What to write. A hold with nothing remembered yet (first run) follows GPS.
+  shown: "{{ 'gps' if mode == 'hold' and self_id == '' else mode }}"
+  home_modes: ['home_wifi', 'home_router']
 
 actions:
   - if:
@@ -141,19 +320,30 @@ actions:
         data:
           message: request_location_update
 
+# No conditions: every trigger writes the entity, so the two timestamps are
+# remembered even when the mode is hold. On hold the previous position is
+# written back unchanged.
 device_tracker:
   latitude: >-
-    {{ state_attr('zone.home', 'latitude') if mode == 'home_wifi'
-       else state_attr(gps_entity, 'latitude') if mode == 'gps'
+    {{ state_attr('zone.home', 'latitude') if shown in home_modes
+       else state_attr(gps_entity, 'latitude') if shown == 'gps'
+       else f.prev_lat if shown == 'hold'
        else none }}
   longitude: >-
-    {{ state_attr('zone.home', 'longitude') if mode == 'home_wifi'
-       else state_attr(gps_entity, 'longitude') if mode == 'gps'
+    {{ state_attr('zone.home', 'longitude') if shown in home_modes
+       else state_attr(gps_entity, 'longitude') if shown == 'gps'
+       else f.prev_lon if shown == 'hold'
        else none }}
   location_accuracy: >-
-    {{ 10 if mode == 'home_wifi'
-       else state_attr(gps_entity, 'gps_accuracy') | int(0) if mode == 'gps'
+    {{ 10 if shown in home_modes
+       else state_attr(gps_entity, 'gps_accuracy') | int(0) if shown == 'gps'
+       else f.prev_acc if shown == 'hold'
        else none }}
-  in_zones: "{{ [] if mode == 'forced_away' else none }}"
+  in_zones: >-
+    {{ [] if shown == 'forced_away' or (shown == 'hold' and f.prev_mode == 'forced_away')
+       else none }}
   attributes:
-    anchor_mode: "{{ mode }}"
+    anchor_mode: "{{ f.prev_mode if shown == 'hold' else shown }}"
+    presence_source: "{{ gps_entity }}"
+    left_home_wifi_at: "{{ (f.t_left | timestamp_utc) if f.t_left > 0 else none }}"
+    router_joined_at: "{{ (f.t_router | timestamp_utc) if f.t_router > 0 else none }}"
