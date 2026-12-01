@@ -1,6 +1,6 @@
 blueprint:
   name: WiFi-Anchored Presence (template device tracker)
-  description: >
+  description: |
     A presence tracker for one person that only changes its mind on decisive
     evidence.
 
@@ -21,17 +21,19 @@ blueprint:
 
     REQUIRED: Companion App with the WiFi connection sensor enabled.
 
-    Usage, under the template: key:
+    Usage, under the template: key. Use one instance per phone.
 
-      - use_blueprint:
-          path: t-d-d/WiFi-Anchored-Presence-Template.yaml
-          input:
-            gps_tracker: device_tracker.my_phone
-            wifi_sensor: sensor.my_phone_wifi_connection
-            home_ssids: MyHomeWiFi
-            router_tracker: device_tracker.my_phone_on_the_router
-        name: My WiFi-Anchored Presence
-        unique_id: wifi_anchored_presence_me
+    ```yaml
+    - use_blueprint:
+        path: t-d-d/WiFi-Anchored-Presence-Template.yaml
+        input:
+          gps_tracker: device_tracker.my_phone
+          wifi_sensor: sensor.my_phone_wifi_connection
+          home_ssids: MyHomeWiFi
+          router_tracker: device_tracker.my_phone_on_the_router
+      name: My WiFi-Anchored Presence
+      unique_id: wifi_anchored_presence_me
+    ```
   domain: template
   author: t-d-d
   source_url: https://raw.githubusercontent.com/t-d-d/ha-blueprints/refs/heads/master/WiFi-Anchored-Presence-Template.yaml
