@@ -51,9 +51,9 @@ def decisive(row, far=500, good=50):
 VARIANTS = [
     (Cfg("E", "the previous blueprint", False, False, False, 120, 300, 420, 300, 900), dict(fix_unknown=False)),
     (Cfg("S", "previous + sticky home (GPS must be clearly away)", False, False, True, 120, 300, 420, 300, 900), dict(fix_unknown=True)),
-    (Cfg("U", "router + uniform 5-min margin (time only)", True, True, False, 120, 300, 420, 300, 900), dict(fix_unknown=True)),
-    (Cfg("Zn", "uniform margin + sticky home, no router", False, True, True, 120, 300, 420, 300, 900), dict(fix_unknown=True)),
-    (Cfg("Z", "router + uniform margin + sticky home (the blueprint)", True, True, True, 120, 300, 420, 300, 900), dict(fix_unknown=True)),
+    (Cfg("U", "router + uniform 5-min margin (time only)", True, True, False, 120, 300, 540, 300, 900), dict(fix_unknown=True)),
+    (Cfg("Zn", "uniform margin + sticky home, no router", False, True, True, 120, 300, 540, 300, 900), dict(fix_unknown=True)),
+    (Cfg("Z", "router + uniform margin + sticky home (the blueprint)", True, True, True, 120, 300, 540, 300, 900), dict(fix_unknown=True)),
 ]
 
 

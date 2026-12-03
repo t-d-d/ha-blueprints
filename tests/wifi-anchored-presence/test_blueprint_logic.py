@@ -21,10 +21,10 @@ import yaml
 
 from presence_core import Cfg, In, ladder, MN, FA
 
-GRACE, MARGIN, WAIT, PINGFOR = 120, 300, 120, 900
+GRACE, MARGIN, WAIT, PINGFOR = 120, 300, 240, 900
 CFG = Cfg("Z", "the blueprint", True, True, True, GRACE, MARGIN, MARGIN + WAIT, MARGIN, PINGFOR)
 TRIGGERS = ["gps", "wifi", "grace", "ping", "away", "router", "recheck", "start", "reload"]
-AGES = [0, 1, 60, 119, 120, 121, 299, 300, 301, 419, 420, 421, 1199, 1200, 1201, 5000]
+AGES = [0, 1, 60, 119, 120, 121, 299, 300, 301, 419, 420, 421, 539, 540, 541, 1199, 1200, 1201, 5000]
 GAPS = [-1] + AGES
 
 
