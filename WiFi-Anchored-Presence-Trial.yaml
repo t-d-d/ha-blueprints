@@ -84,8 +84,9 @@ blueprint:
       name: Reply Wait
       description: >
         After leaving home WiFi, how long past the margin to wait for the
-        phone's answer before marking Away.
-      default: 120
+        phone's answer before marking Away. A sleeping phone can take over
+        two minutes.
+      default: 240
       selector:
         number:
           min: 0
