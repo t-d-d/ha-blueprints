@@ -43,6 +43,48 @@ def load_templates(path):
     return env.from_string(v["mode"]), env.from_string(v["do_ping"])
 
 
+def check_router_edge(path):
+    """Every router state sequence up to length 7: the blueprint's router_edge fires
+    exactly when the tracker becomes home and its last real state was not_home."""
+    with open(path) as fh:
+        v = yaml.load(fh, Loader)["variables"]
+    env = jinja2.Environment(undefined=jinja2.StrictUndefined)
+    edge_t, real_t = env.from_string(v["router_edge"]), env.from_string(v["router_real"])
+    states, real_states = ["home", "not_home", "unavailable", "unknown"], ("home", "not_home")
+    checked = bad = 0
+    for n in range(2, 8):
+        for seq in itertools.product(states, repeat=n):
+            if any(a == b for a, b in zip(seq, seq[1:])):
+                continue  # a state trigger only fires on a change
+            for first_seen in ("", "home", "not_home"):  # what the tracker remembered before
+                mem = want_mem = first_seen
+                if seq[0] in real_states:
+                    mem = want_mem = seq[0]
+                for prev, cur in zip(seq, seq[1:]):
+                    ctx = dict(trigger=SimpleNamespace(id="router"), router_now=cur, router_from=prev,
+                               router_prev_real=mem)
+                    got = edge_t.render(**ctx).strip() == "True"
+                    want = cur == "home" and want_mem == "not_home"
+                    mem = real_t.render(**ctx).strip()
+                    if cur in real_states:
+                        want_mem = cur
+                    checked += 1
+                    if got != want or mem != want_mem:
+                        bad += 1
+                        if bad <= 5:
+                            print("ROUTER MISMATCH", seq, first_seen, prev, cur, got, want, mem, want_mem)
+    # no other trigger may ever count as the router seeing the phone join
+    for trig in TRIGGERS:
+        if trig != "router":
+            for now, frm, mem in itertools.product(states, states + [""], ["", "home", "not_home"]):
+                ctx = dict(trigger=SimpleNamespace(id=trig), router_now=now, router_from=frm, router_prev_real=mem)
+                checked += 1
+                if edge_t.render(**ctx).strip() == "True":
+                    bad += 1
+    print("router edge: %d steps, %d mismatches" % (checked, bad))
+    return bad
+
+
 def render(mode_t, ping_t, f, trig):
     ctx = dict(f=f, trigger=SimpleNamespace(id=trig), grace_sec=GRACE, margin_sec=MARGIN, wait_sec=WAIT)
     mode = mode_t.render(**ctx).strip()
@@ -90,6 +132,7 @@ def main():
             if bad <= 10:
                 print("BATTERY MISMATCH", trig, low, "expected", expect_low[0], "blueprint:", got_low[0])
     print("%d cases, %d distinct outcomes, %d mismatches" % (checked, len(seen), bad))
+    bad += check_router_edge(path)
     return 1 if bad else 0
 
 

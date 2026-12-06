@@ -6,7 +6,8 @@ blueprint:
 
     1. HOME while the phone app reports a home WiFi network. Nothing overrides this.
     2. HOME when the router sees the phone join (optional). Only the change from
-       not_home to home is used. The router is never used to mark anyone away.
+       not_home to home is used (also when the router's tracker was briefly
+       unavailable in between). The router is never used to mark anyone away.
     3. AWAY while the phone app reports some other WiFi network.
     4. After the phone joins or leaves home WiFi, GPS is ignored for a margin
        (the app can deliver a fix that is up to 5 minutes old). The phone is then
@@ -64,7 +65,8 @@ blueprint:
       description: >
         The router's device tracker for this phone. Only the moment it changes
         from not_home to home is used, as proof the phone has just joined the
-        home network.
+        home network. If the tracker goes unavailable and comes back as home,
+        that counts only when its last real state was not_home.
       default: []
       selector:
         entity:
@@ -166,8 +168,7 @@ triggers:
     id: away
   - trigger: state
     entity_id: !input router_tracker
-    from: not_home
-    to: home
+    to: null
     id: router
   - trigger: time_pattern
     minutes: "/5"
@@ -188,13 +189,26 @@ variables:
   good_m: !input accurate_fix
   base_name: "{{ gps_entity.split('.')[1] }}"
   # This tracker's own entity. It keeps two timestamps in its attributes
-  # (left_home_wifi_at, router_joined_at) and finds itself by presence_source,
-  # so use one instance of this blueprint per gps_tracker.
+  # (left_home_wifi_at, router_joined_at) and the router's last real state
+  # (router_last_state), and finds itself by presence_source, so use one
+  # instance of this blueprint per gps_tracker.
   self_id: >-
     {{ states.device_tracker
        | selectattr('attributes.presence_source', 'defined')
        | selectattr('attributes.presence_source', 'eq', gps_entity)
        | map(attribute='entity_id') | first | default('') }}
+  # Did the router just see the phone join? router_now, router_from and
+  # router_prev_real read Home Assistant; router_edge and router_real are pure
+  # functions of those three. A router tracker can pass through unavailable, so
+  # "joined" means: it is home now, and its last real state was not_home.
+  router_now: "{{ states(router_entity) if router_entity is string and router_entity != '' else '' }}"
+  router_from: "{{ trigger.from_state.state if trigger.id == 'router' and trigger.from_state is not none else '' }}"
+  router_prev_real: "{{ state_attr(self_id, 'router_last_state') or '' }}"
+  router_edge: >-
+    {{ trigger.id == 'router' and router_now == 'home'
+       and (router_from == 'not_home'
+            or (router_from not in ['home', 'not_home'] and router_prev_real == 'not_home')) }}
+  router_real: "{{ router_now if router_now in ['home', 'not_home'] else router_prev_real }}"
   # f = the facts the ladder decides on. Everything that reads Home Assistant
   # state is here; `mode` and `do_ping` below are pure functions of f.
   #   w              home | other | none: the app's WiFi sensor, classified
@@ -236,7 +250,7 @@ variables:
         and trigger.from_state.state in home_ssids and w != 'home' -%}
     {%- set t_left = now_ts if left_now else prev_left -%}
     {%- set has_router = router_entity is string and router_entity != '' -%}
-    {%- set t_router = now_ts if trigger.id == 'router' else (prev_router if has_router else 0) -%}
+    {%- set t_router = now_ts if (router_edge | bool(false)) else (prev_router if has_router else 0) -%}
     {%- set batt = states('sensor.' ~ base_name ~ '_battery_level') | int(100) -%}
     {{- dict(
         w=w,
@@ -350,3 +364,4 @@ device_tracker:
     presence_source: "{{ gps_entity }}"
     left_home_wifi_at: "{{ (f.t_left | timestamp_utc) if f.t_left > 0 else none }}"
     router_joined_at: "{{ (f.t_router | timestamp_utc) if f.t_router > 0 else none }}"
+    router_last_state: "{{ router_real }}"
