@@ -1,0 +1,77 @@
+blueprint:
+  name: Person leaves home
+  description: >
+    When a person leaves home, switch off their room: lights off, then every
+    media player in the room is stopped and then turned off.
+
+    Stop reaches players that can't be turned off (Sonos, Echos); turn off
+    reaches TVs. Home Assistant skips any player that doesn't support a step,
+    so nothing in the room needs listing here. Skipped while the sleeping-hours
+    schedule is on, and never fired by presence going unknown or unavailable.
+  domain: automation
+  source_url: https://raw.githubusercontent.com/t-d-d/ha-blueprints/refs/heads/master/person-leaves-home.yaml
+
+  input:
+    person:
+      name: Person
+      selector:
+        entity:
+          filter:
+            - domain: person
+
+    room:
+      name: Their room
+      description: Lights and media players in this area are switched off.
+      selector:
+        area: {}
+
+    sleeping_schedule:
+      name: Sleeping hours schedule
+      description: Nothing happens while this schedule is on.
+      selector:
+        entity:
+          filter:
+            - domain: schedule
+
+    extra_actions:
+      name: Extra actions
+      description: Anything else to do for this person, after the room is switched off.
+      default: []
+      selector:
+        action: {}
+
+mode: single
+
+triggers:
+  - trigger: zone.left
+    target:
+      entity_id: !input person
+    options:
+      zone: zone.home
+
+conditions:
+  - condition: state
+    entity_id: !input sleeping_schedule
+    state: "off"
+
+actions:
+  - alias: Lights off
+    action: light.turn_off
+    target:
+      area_id: !input room
+
+  - alias: Stop media players
+    action: media_player.media_stop
+    target:
+      area_id: !input room
+    continue_on_error: true
+
+  - alias: Turn off media players
+    note: Runs after stop, because a TV that is already off may ignore stop.
+    action: media_player.turn_off
+    target:
+      area_id: !input room
+    continue_on_error: true
+
+  - alias: Extra actions
+    sequence: !input extra_actions
