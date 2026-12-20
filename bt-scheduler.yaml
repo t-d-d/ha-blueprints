@@ -6,11 +6,17 @@ blueprint:
     
     LOGIC PRIORITY:
     1. Smart Override (User Template)
-       - Can force a specific preset or fall back to a default.
-    2. Away Matrix (Schedule On/Off)
-       - Active only if everyone is Away AND not in any monitored Zone.
-    3. Home Matrix (Schedule On/Off)
-       - Default state.
+       - Returns a preset name to force that preset.
+    2. Schedule block data
+       - Each block of the schedule can carry `preset` (someone home) and
+         `away_preset` (everyone away). Set them under the block's advanced
+         settings in the schedule editor, e.g.
+           preset: comfort
+           away_preset: away
+    3. Defaults, when the schedule is off or the block names no preset
+       - Someone home: home (schedule on), sleep (schedule off)
+       - Everyone away: eco (schedule on), away (schedule off)
+    "Away" means every person is away and none is in a monitored zone.
 
     MANUAL CHANGES:
     Changing the temperature on a dial saves it as the new temperature for
@@ -33,7 +39,9 @@ blueprint:
 
     schedule_entity:
       name: Schedule
-      description: Defines your "Awake/Active" hours (On) vs "Sleep" hours (Off).
+      description: >
+        On = active hours, off = sleep hours. A block's data can name the
+        presets to use while it is on (`preset`, `away_preset`).
       selector:
         entity:
           domain: schedule
@@ -58,56 +66,19 @@ blueprint:
           domain: zone
           multiple: true
 
-    # --- MATRIX PRESETS ---
-    preset_home_sched:
-      name: 🏠 Home + Active (Schedule On)
-      description: Standard comfort mode.
-      default: 'home'
-      selector: &preset_selector
-        select:
-          options: [home, comfort, active, boost, none]
-          custom_value: true
-
-    preset_home_sleep:
-      name: 🏠 Home + Sleep (Schedule Off)
-      description: Night setback / Sleep mode.
-      default: 'sleep'
-      selector: &preset_selector_eco
-        select:
-          options: [sleep, eco, night, 'off', none, away]
-          custom_value: true
-
-    preset_away_sched:
-      name: 🚲 Away + Active (Schedule On)
-      description: Daytime Away. Use 'Eco' for efficient pre-heating.
-      default: 'eco'
-      selector: *preset_selector_eco
-
-    preset_away_sleep:
-      name: 🚲 Away + Sleep (Schedule Off)
-      description: Night Away. Use 'Away' or 'Off'.
-      default: 'away'
-      selector: *preset_selector_eco
-
     # --- OVERRIDE ---
     override_template:
       name: Smart Override Logic
       description: >
-        Return a preset name (e.g., 'boost') to force that state.
-        Return 'True' to use the Default Override Preset below.
-        
+        Return a preset name (e.g., 'boost') to force that preset, or false
+        to let the schedule decide.
+
         VARIABLES AVAILABLE:
         - is_scheduled (bool)
         - is_someone_home (bool)
       default: "{{ false }}"
       selector:
         template: {}
-
-    preset_override_default:
-      name: Default Override Preset
-      description: Used if your Template Logic returns simple 'True'.
-      default: 'boost'
-      selector: *preset_selector
 
 # Queued so a manual change is never dropped while a 5-minute run is going,
 # and the 5-minute run waits until a manual change has been saved.
@@ -148,16 +119,13 @@ variables:
   monitor_person: !input monitor_person
   monitor_zones: !input monitor_zones
   
-  # Presets
-  p_home_sched: !input preset_home_sched
-  p_home_sleep: !input preset_home_sleep
-  p_away_sched: !input preset_away_sched
-  p_away_sleep: !input preset_away_sleep
-  p_over_def: !input preset_override_default
-
   # 2. Context Helpers
   is_scheduled: "{{ is_state(schedule_entity, 'on') }}"
-  
+
+  # Presets named by the active block's data (none when off or not set)
+  block_preset: "{{ state_attr(schedule_entity, 'preset') if is_scheduled else none }}"
+  block_away_preset: "{{ state_attr(schedule_entity, 'away_preset') if is_scheduled else none }}"
+
   # Calculate Presence (Home + Zones)
   # People states return the 'Friendly Name' of the zone they are in.
   zone_names: "{{ expand(monitor_zones) | map(attribute='attributes.friendly_name') | list }}"
@@ -173,18 +141,16 @@ variables:
   # 4. THE DECISION ENGINE
   final_preset: >-
     {# --- CHECK OVERRIDE FIRST --- #}
-    {% if raw_override in [true, 'True', 'true', 'on'] %}
-      {{ p_over_def }}
-    {% elif raw_override not in [false, 'False', 'false', 'off', '', none] %}
+    {% if raw_override not in [false, 'False', 'false', 'off', '', none] %}
       {{ raw_override }}
-    
-    {# --- CHECK AWAY MATRIX --- #}
+
+    {# --- EVERYONE AWAY --- #}
     {% elif not is_someone_home %}
-      {{ p_away_sched if is_scheduled else p_away_sleep }}
-      
-    {# --- DEFAULT TO HOME MATRIX --- #}
+      {{ block_away_preset or ('eco' if is_scheduled else 'away') }}
+
+    {# --- SOMEONE HOME --- #}
     {% else %}
-      {{ p_home_sched if is_scheduled else p_home_sleep }}
+      {{ block_preset or ('home' if is_scheduled else 'sleep') }}
     {% endif %}
 
 action:
